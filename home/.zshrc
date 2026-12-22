@@ -22,6 +22,10 @@ zstyle ':omz:update' mode reminder       # never block a new shell on an update 
 ZSH_AUTOSUGGEST_USE_ASYNC=1
 ZSH_AUTOSUGGEST_MANUAL_REBIND=1
 ZSH_AUTOSUGGEST_BUFFER_MAX_SIZE=40
+# The magic paste replays pasted text one character at a time, very slow for long text.
+DISABLE_MAGIC_FUNCTIONS="true"
+# Keep the other half of it: quoting ? and & while typing a URL. (kitty quotes pasted URLs itself.)
+autoload -Uz url-quote-magic && zle -N self-insert url-quote-magic
 source $ZSH/oh-my-zsh.sh
 [[ -f ~/.p10k.zsh ]] && source ~/.p10k.zsh
 
