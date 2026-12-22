@@ -1,0 +1,11 @@
+.DS_Store
+__pycache__/
+*.bak*
+*.local
+# Machines and keys stay out of this repository.
+config/rt/hosts
+.ssh/
+# Shell droppings, if home/ is ever used as ZDOTDIR.
+.zsh_history*
+.zcompdump*
+.zsh_sessions/

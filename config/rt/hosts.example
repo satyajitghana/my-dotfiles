@@ -1,0 +1,4 @@
+# Machines for `rt`, one per line: <name> <ssh target>
+# The target is a Host alias from ~/.ssh/config or user@host. Copy to ~/.config/rt/hosts.
+gpubox   gpubox
+server   me@server.example.com

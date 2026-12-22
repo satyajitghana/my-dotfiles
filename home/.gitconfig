@@ -1,0 +1,37 @@
+[user]
+	name = Satyajit Ghana
+	email = satyajitghana7@gmail.com
+[init]
+	defaultBranch = master
+[core]
+	pager = delta
+[interactive]
+	diffFilter = delta --color-only
+[delta]
+	navigate = true
+	side-by-side = true
+	line-numbers = true
+	syntax-theme = gruvbox-dark
+[diff]
+	algorithm = histogram
+	colorMoved = default
+[merge]
+	conflictStyle = zdiff3
+# Remember how a conflict was resolved and reuse it the next time the same one appears.
+[rerere]
+	enabled = true
+# `git push` on a new branch just works, and branches deleted on the remote disappear here too.
+[push]
+	autoSetupRemote = true
+[fetch]
+	prune = true
+# Newest branches first, tags in version order, and the diff in the commit editor.
+[branch]
+	sort = -committerdate
+[tag]
+	sort = version:refname
+[commit]
+	verbose = true
+# Machine-only settings (work email, signing key).
+[include]
+	path = ~/.gitconfig.local

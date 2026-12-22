@@ -1,0 +1,10 @@
+# atuin: local-only history database (no sync unless you `atuin login`). ctrl-r opens it;
+# up-arrow stays with history-substring-search.
+auto_sync = false
+update_check = false
+search_mode = "fuzzy"
+filter_mode_shell_up_key_binding = "directory"
+style = "compact"
+inline_height = 20
+show_preview = true
+enter_accept = false

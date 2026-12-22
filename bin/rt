@@ -1,0 +1,895 @@
+#!/usr/bin/env python3
+"""rt: remote tmux + Claude Code, across every machine you can ssh to.
+
+  rt                         picker: every tmux pane on every host, Claude panes marked
+                             working / WAITING / APPROVE, live preview of the pane.
+                               enter   attach (new kitty tab)     ctrl-n  new Claude on that host
+                               ctrl-s  new shell session          ctrl-r  refresh
+  rt claude                  only the Claude panes, with their state
+  rt ls [target ...]         table of panes (all hosts, or just the given ones)
+  rt <target> [session]      attach to (or create) a session; default "main"
+  rt new <target> [name] [dir]     start Claude in a new tmux session (dir default ~)
+  rt shell <target> [name] [dir]   start a plain shell session
+  rt peek <target> <session[:win.pane]> [-n 40]   print the pane's last lines
+  rt send <target> <session[:win.pane]> <text>    type a line into the pane and press Enter
+  rt watch [-i 30]           notify when a Claude pane starts waiting for you or needs approval
+  rt hosts | rt add <target> [name] | rt rm <name> | rt doctor <target>
+
+A target is a name from ~/.config/rt/hosts, a Host alias from ~/.ssh/config, or any user@host.
+"""
+import os, re, shlex, subprocess, sys, threading, time
+from concurrent.futures import ThreadPoolExecutor, as_completed
+
+HOSTS_FILE = os.environ.get("RT_HOSTS", os.path.expanduser("~/.config/rt/hosts"))
+TIMEOUT = int(os.environ.get("RT_TIMEOUT", "6"))
+SSH = ["ssh", "-o", "BatchMode=yes", "-o", f"ConnectTimeout={TIMEOUT}", "-o", "LogLevel=ERROR"]
+# rt keeps its own shared connection per host (its own socket, so it never touches the shared
+# sockets your normal ssh uses): the first call pays the handshake, later scans and previews reuse
+# it (~0.2 s even through a jump host). A stale socket is detected and retried without sharing.
+MUX = ["-o", "ControlMaster=auto", "-o", "ControlPath=~/.ssh/rt-%C", "-o", "ControlPersist=4h"]  # stay warm across breaks
+NO_MUX = ["-o", "ControlMaster=no", "-o", "ControlPath=none"]
+SEP = "|~|"  # old tmux mangles tabs in formats
+FMT = SEP.join(["#{session_name}", "#{window_index}.#{pane_index}", "#{session_attached}",
+                "#{session_activity}", "#{pane_current_command}", "#{pane_title}",
+                "#{pane_start_command}", "#{pane_id}", "#{window_active}", "#{pane_active}", "#{window_name}"])
+# One round trip per host: every pane, the remote clock, and the tail of each Claude-ish pane.
+SCAN = f"""
+tmux list-panes -a -F '{FMT}' 2>/dev/null
+echo "__NOW__$(date +%s)"
+for p in $(tmux list-panes -a -F '#{{pane_id}}:#{{pane_current_command}}' 2>/dev/null | grep -E ':(claude|node)$' | cut -d: -f1); do
+  echo "__PANE__$p"; tmux capture-pane -p -t "$p" -S -30 2>/dev/null | tail -30
+done
+"""
+SHELLS = {"bash", "zsh", "sh", "fish", "-bash", "-zsh"}
+
+
+# ---------------------------------------------------------------- hosts
+def load_hosts():
+    hosts = []
+    try:
+        for line in open(HOSTS_FILE):
+            line = line.split("#", 1)[0].strip()
+            if line:
+                parts = line.split()
+                hosts.append((parts[0], parts[1] if len(parts) > 1 else parts[0]))
+    except FileNotFoundError:
+        pass
+    return hosts
+
+
+def resolve(target):
+    """(display name, ssh target) for a hosts-file name, an ssh alias, or user@host."""
+    for name, tgt in load_hosts():
+        if target in (name, tgt):
+            return name, tgt
+    return target, target
+
+
+def ssh(target, cmd, tty=False, timeout=None):
+    if tty:
+        return subprocess.run(SSH + ["-t", target, cmd], text=True)
+    # -n and stdin=/dev/null: a background ssh must never touch the terminal, or it blocks while
+    # fzf owns it (that is what made the picker hang while `rt ls` was fast)
+    r = subprocess.run(SSH + MUX + ["-n", target, cmd], stdin=subprocess.DEVNULL, capture_output=True,
+                       text=True, timeout=timeout)
+    if r.returncode == 255 and re.search(r"mux|master|control socket|ControlPath", r.stderr, re.I):
+        r = subprocess.run(SSH + NO_MUX + ["-n", target, cmd], stdin=subprocess.DEVNULL, capture_output=True,
+                           text=True, timeout=timeout)
+    return r
+
+
+# ---------------------------------------------------------------- scanning
+def claude_state(tail):
+    t = tail[-1800:]
+    if re.search(r"Do you want to|Would you like to|\b1\. Yes\b|❯ 1\.", t):
+        return "APPROVE"
+    if re.search(r"esc to interrupt|Esc to interrupt|ctrl\+c to interrupt", t):
+        return "working"
+    if re.search(r"^❯ ?|^> ?$|\? for shortcuts|shift\+tab to cycle|auto mode|accept edits|plan mode", t, re.M):
+        return "WAITING"
+    return "claude"
+
+
+def age(seconds):
+    s = max(0, seconds)
+    return f"{s}s" if s < 60 else f"{s//60}m" if s < 3600 else f"{s//3600}h" if s < 86400 else f"{s//86400}d"
+
+
+def _dbg(msg):
+    if os.environ.get("RT_DEBUG"):
+        with open(os.environ["RT_DEBUG"], "a") as f:
+            f.write(f"{time.monotonic():.2f} {msg}\n")
+
+
+def scan_host(name, target):
+    _dbg(f"scan start {name}")
+    try:
+        r = ssh(target, SCAN, timeout=TIMEOUT + 6)
+        _dbg(f"scan end {name} rc={r.returncode} err={r.stderr.strip()[:120]!r}")
+    except subprocess.TimeoutExpired:
+        _dbg(f"scan TIMEOUT {name}")
+        return [dict(host=name, target=target, session="-", pane="-", err="timeout")]
+    if r.returncode not in (0, 1) and not r.stdout:
+        return [dict(host=name, target=target, session="-", pane="-", err="unreachable")]
+    now, rows, tails, cur = 0, [], {}, None
+    for line in r.stdout.splitlines():
+        if line.startswith("__NOW__"):
+            now = int(line[7:] or 0); cur = None; continue
+        if line.startswith("__PANE__"):
+            cur = line[8:]; tails[cur] = []; continue
+        if cur is not None:
+            tails[cur].append(line); continue
+        f = line.split(SEP)
+        if len(f) < 8:
+            continue
+        s, wp, att, act, cmd, title, start, pid = f[:8]
+        wact, pact, wname = (f[8:11] + ["0", "0", ""])[:3]
+        rows.append(dict(host=name, target=target, session=s, pane=wp, attached=att != "0",
+                         act=int(act or 0), cmd=cmd, title=title, start=start, pid=pid,
+                         active=(wact == "1" and pact == "1"), window_name=wname))
+    if not rows:
+        return [dict(host=name, target=target, session="-", pane="-", err="no tmux sessions")]
+    for row in rows:
+        tail = "\n".join(tails.get(row["pid"], []))
+        running = row["cmd"]
+        if running in SHELLS and row["start"]:
+            try:
+                w = shlex.split(row["start"].replace('"', ""))
+            except ValueError:
+                w = row["start"].split()
+            if w and w[0] in SHELLS and len(w) > 1:
+                w = w[1:]
+            if w and w[0] not in ("export", "cd", "source", ".", "env", "exec"):
+                running = os.path.basename(w[0])
+        is_claude = row["cmd"] == "claude" or (row["cmd"] == "node" and re.search(
+            r"esc to interrupt|\? for shortcuts|shift\+tab to cycle|auto mode|✻|✳", tail + row["title"]))
+        row["running"] = "claude" if is_claude else running
+        row["state"] = claude_state(tail) if is_claude else ""
+        row["idle"] = age(now - row["act"]) if now else "?"
+    return rows
+
+
+def scan(targets=None):
+    hosts = [resolve(t) for t in targets] if targets else load_hosts()
+    if not hosts:
+        sys.exit(f"rt: no hosts. Add one: rt add user@host [name]   (file: {HOSTS_FILE})")
+    with ThreadPoolExecutor(max_workers=16) as ex:
+        out = [r for rows in ex.map(lambda h: scan_host(*h), hosts) for r in rows]
+    return sorted(out, key=lambda r: (r["host"], r["session"], r["pane"]))
+
+
+COLS = ["HOST", "SESSION", "PANE", "STATE", "IDLE", "RUNNING", "TITLE"]
+COLOR = {"WAITING": "\033[1;33m", "APPROVE": "\033[1;31m", "working": "\033[32m"}
+
+
+def fmt_rows(rows, color=True):
+    data = []
+    for r in rows:
+        if r.get("err"):
+            data.append([r["host"], "-", "-", "-", "-", r["err"], ""]); continue
+        data.append([r["host"], r["session"], r["pane"], r["state"] or "-", r["idle"],
+                     r["running"], (r["title"] or "")[:60]])
+    widths = [max([len(h)] + [len(d[i]) for d in data]) for i, h in enumerate(COLS)]
+
+    def line(cells):
+        out = []
+        for i, c in enumerate(cells):
+            pad = c.ljust(widths[i]) if i < len(cells) - 1 else c
+            if color and i == 3 and c in COLOR:
+                pad = COLOR[c] + pad + "\033[0m"
+            out.append(pad)
+        return "  ".join(out)
+    return line(COLS), [line(d) for d in data], data
+
+
+# ---------------------------------------------------------------- actions
+def q(s):
+    return shlex.quote(s)
+
+
+def have(cmd):
+    return subprocess.run(["which", cmd], capture_output=True).returncode == 0
+
+
+def attach(target, session="main", pane=None, pid=None):
+    name, tgt = resolve(target)
+    sel = ""
+    if pane and pane != "-":
+        sel = f"tmux select-window -t {q(session + ':' + pane.split('.')[0])} 2>/dev/null; "
+        if pid:
+            sel += f"tmux select-pane -t {q(pid)} 2>/dev/null; "
+    remote = f"{sel}tmux attach -t {q(session)} 2>/dev/null || tmux new-session -s {q(session)}"
+    # reuse rt's warm connection to that host (opened by the scan), so attaching is instant even
+    # through a jump host; if that socket is stale, fall back to a fresh connection
+    check = subprocess.run(["ssh", "-o", "ControlPath=~/.ssh/rt-%C", "-O", "check", tgt], stdin=subprocess.DEVNULL, capture_output=True)
+    mux = MUX if check.returncode == 0 else []
+    cmd = ["env", "TERM=xterm-256color", "ssh", *mux, "-t", tgt, remote]
+    if os.environ.get("KITTY_LISTEN_ON") and have("kitten"):
+        subprocess.run(["kitten", "@", "launch", "--type=tab", "--tab-title", f"{name}:{session}"] + cmd,
+                       capture_output=True)
+    else:
+        os.execvp(cmd[0], cmd)
+
+
+def new_session(target, name=None, directory="~", claude=True):
+    _, tgt = resolve(target)
+    name = name or ("claude-" + time.strftime("%H%M") if claude else "main")
+    d = directory if directory.startswith("~") else q(directory)
+    remote = f"cd {d} && tmux new-session -d -s {q(name)} -c \"$PWD\""
+    if claude:  # typed into the session's own shell, so its PATH (with ~/.local/bin) finds claude
+        remote += f" && tmux send-keys -t {q(name)} 'claude' Enter"
+    r = ssh(tgt, remote)
+    if r.returncode != 0:
+        sys.exit(f"rt: could not start {name} on {target}: {(r.stderr or r.stdout).strip()}")
+    print(f"started {'Claude' if claude else 'shell'} in {target}:{name} ({directory})")
+    return name
+
+
+def target_ref(ref):
+    s, _, wp = ref.partition(":")
+    return f"{s}:{wp}" if wp else s
+
+
+def peek(target, ref, n=40):
+    _, tgt = resolve(target)
+    r = ssh(tgt, f"tmux capture-pane -p -e -t {q(target_ref(ref))} -S -{n} 2>&1 | tail -{n}")
+    sys.stdout.write(r.stdout or r.stderr)
+
+
+def send(target, ref, text):
+    _, tgt = resolve(target)
+    t = q(target_ref(ref))
+    r = ssh(tgt, f"tmux send-keys -t {t} -l {q(text)} && tmux send-keys -t {t} Enter")
+    print("sent" if r.returncode == 0 else f"failed: {r.stderr.strip()}")
+
+
+def osa(s):
+    return '"' + s.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
+
+def notify(title, body):
+    if have("kitten") and subprocess.run(["kitten", "notify", title, body], capture_output=True).returncode == 0:
+        return
+    subprocess.run(["osascript", "-e", f"display notification {osa(body)} with title {osa(title)}"])
+
+
+def watch(interval=30):
+    prev = {}
+    print(f"rt watch: checking every {interval}s; ctrl-c to stop")
+    while True:
+        for r in scan():
+            if r.get("err") or r["running"] != "claude":
+                continue
+            key = (r["host"], r["session"], r["pane"])
+            st, was = r["state"], prev.get(key)
+            if st in ("WAITING", "APPROVE") and was not in (None, "WAITING", "APPROVE"):
+                what = "needs approval" if st == "APPROVE" else "is waiting for you"
+                notify(f"Claude {what}", f"{r['host']}:{r['session']}  {r['title'][:60]}")
+                print(time.strftime("%H:%M"), r["host"], r["session"], what, flush=True)
+            prev[key] = st
+        time.sleep(interval)
+
+
+def doctor(target):
+    name, tgt = resolve(target)
+    r = ssh(tgt, "echo host=$(hostname); tmux -V 2>/dev/null || echo 'tmux: MISSING';"
+                 " (command -v claude || ls ~/.local/bin/claude 2>/dev/null || echo 'claude: not on PATH')")
+    print(f"{name} ({tgt}): " + ("ok" if r.returncode == 0 else "ssh FAILED"))
+    print(r.stdout.strip() or r.stderr.strip())
+
+
+def add_host(target, name=None):
+    name = name or re.sub(r"^.*@", "", target).split(".")[0]
+    os.makedirs(os.path.dirname(HOSTS_FILE), exist_ok=True)
+    if any(n == name for n, _ in load_hosts()):
+        sys.exit(f"rt: {name} already in {HOSTS_FILE}")
+    with open(HOSTS_FILE, "a") as f:
+        f.write(f"{name:<12}{target}\n")
+    print(f"added {name} -> {target}")
+    doctor(name)
+
+
+def rm_host(name):
+    lines = open(HOSTS_FILE).read().splitlines(True)
+    keep = [l for l in lines if l.split("#", 1)[0].split()[:1] != [name]]
+    if len(keep) == len(lines):
+        sys.exit(f"rt: no host named {name}")
+    open(HOSTS_FILE, "w").writelines(keep)
+    print(f"removed {name}")
+
+
+# ---------------------------------------------------------------- picker
+STATE_RANK = {"APPROVE": 0, "WAITING": 1, "working": 2, "claude": 3, "": 4}
+ICON = {"APPROVE": ("●", "1;31"), "WAITING": ("◐", "1;33"), "working": ("⟳", "32"), "claude": ("✳", "38;5;208"),
+        "": ("○", "38;5;243"), "err": ("✗", "31")}
+DIM, HOSTC, BOLD, RESET = "\033[38;5;243m", "\033[38;5;108m", "\033[1m", "\033[0m"
+
+
+def sessions_of(rows):
+    """Group one host's pane rows into sessions: pane count, windows, the most urgent Claude state,
+    the active pane (what a session row previews and attaches to), and a one-line summary."""
+    out = {}
+    for r in rows:
+        out.setdefault(r["session"], []).append(r)
+    result = []
+    for name, panes in out.items():
+        claude = [p for p in panes if p.get("running") == "claude"]
+        state = min((p["state"] or "claude" for p in claude), key=lambda x: STATE_RANK.get(x, 9), default="")
+        active = next((p for p in panes if p.get("active")), panes[0])
+        focus = min(claude, key=lambda p: STATE_RANK.get(p["state"] or "claude", 9)) if claude else active
+        if claude:
+            what = (focus.get("title") or "claude").strip()
+        else:
+            seen = []
+            for p in panes:
+                if p.get("running") and p["running"] not in seen:
+                    seen.append(p["running"])
+            what = ", ".join(seen)
+        result.append(dict(host=panes[0]["host"], session=name, panes=len(panes),
+                           windows=len({p["pane"].split(".")[0] for p in panes}),
+                           attached=any(p.get("attached") for p in panes), state=state,
+                           idle=panes[0].get("idle", "?"), what=what, focus=focus))
+    return sorted(result, key=lambda x: (STATE_RANK.get(x["state"], 9), x["session"]))
+
+
+def kitty_zoom():
+    """Inside kitty, in a tab with several panes: zoom this pane to the whole tab (stack layout)
+    for the picker. Returns the layout to restore, or None."""
+    wid = os.environ.get("KITTY_WINDOW_ID")
+    if not (os.environ.get("KITTY_LISTEN_ON") and wid and have("kitten")):
+        return None
+    try:
+        import json
+        r = kitty_rc("ls", "--match", f"id:{wid}")
+        tab = json.loads(r.stdout)[0]["tabs"][0]
+        if len(tab["windows"]) > 1 and tab.get("layout") != "stack":
+            kitty_rc("goto-layout", "--match", f"window_id:{wid}", "stack")
+            return tab.get("layout")
+    except Exception:
+        pass
+    return None
+
+
+def kitty_unzoom(layout):
+    if layout:
+        kitty_rc("goto-layout", "--match", f"window_id:{os.environ.get('KITTY_WINDOW_ID')}", layout)
+
+
+def picker(only_claude=False):
+    import json, socket, tempfile, urllib.request, shutil as _sh
+    me = os.path.abspath(sys.argv[0])
+    hosts = load_hosts()
+    if not hosts:
+        sys.exit(f"rt: no hosts. Add one: rt add user@host [name]   (file: {HOSTS_FILE})")
+    names = [n for n, _ in hosts]
+    work = tempfile.mkdtemp(prefix="rt-")
+    rows_file, view_file = os.path.join(work, "rows"), os.path.join(work, "view")
+    open(view_file, "w").write("sessions")
+    data = {}                     # host -> list of pane rows (or one error row)
+    lock = threading.Lock()
+
+    with socket.socket() as sk:   # a free local port for fzf's control server
+        sk.bind(("127.0.0.1", 0)); port = sk.getsockname()[1]
+
+    def post(action):
+        try:
+            r = urllib.request.urlopen(urllib.request.Request(f"http://127.0.0.1:{port}", data=action.encode(),
+                                                              method="POST"), timeout=1)
+            _dbg(f"post ok {r.status} {action[:60]!r}")
+        except Exception as e:
+            body = getattr(e, "read", lambda: b"")()[:200]
+            _dbg(f"post FAIL {e} {body!r} {action[:80]!r}")
+
+    def widths():
+        cols = _sh.get_terminal_size((160, 40)).columns
+        list_w = int(cols * 0.38) - 6 if cols >= 150 else cols - 6
+        hw = max([4] + [len(n) for n in names])
+        return hw, max(20, list_w)
+
+    def render():
+        view = open(view_file).read().strip()
+        hw, ww = widths()
+        lines = []
+        with lock:
+            snapshot = {h: list(rows) for h, rows in data.items()}
+        # hosts whose sessions need you come first, then the rest in hosts-file order
+        def host_rank(h):
+            rows = snapshot.get(h) or []
+            return min((STATE_RANK.get(r.get("state") or ("claude" if r.get("running") == "claude" else ""), 9)
+                        for r in rows if not r.get("err")), default=9)
+        for h in sorted(names, key=lambda h: (host_rank(h), names.index(h))):
+            rows = snapshot.get(h)
+            first = True
+            def hostcol():
+                nonlocal first
+                c = (HOSTC if first else DIM) + h.ljust(hw) + RESET
+                first = False
+                return c
+            if rows is None:
+                lines.append(f"{h}\x1f-\x1f-\x1f-\x1fL\t{DIM}…{RESET} {hostcol()}  {DIM}connecting…{RESET}")
+                continue
+            if rows and rows[0].get("err") and rows[0]["err"] != "no tmux sessions":
+                ic, col = ICON["err"]
+                lines.append(f"{h}\x1f-\x1f-\x1f-\x1fE\t\033[{col}m{ic}{RESET} {hostcol()}  \033[31m{rows[0]['err']}{RESET}")
+                continue
+            live = [r for r in rows if not r.get("err")]
+            if only_claude:
+                live = [r for r in live if r.get("running") == "claude"]
+            if view == "panes":
+                for sess in sessions_of(live):
+                    for r in sorted([r for r in live if r["session"] == sess["session"]], key=lambda r: r["pane"]):
+                        st = r["state"] if r.get("running") == "claude" else ""
+                        ic, col = ICON.get(st or ("claude" if r.get("running") == "claude" else ""), ICON[""])
+                        label = f"{sess['session']}:{r['pane']}"
+                        what = (r.get("title") if r.get("running") == "claude" else r.get("running")) or ""
+                        lines.append(f"{h}\x1f{r['session']}\x1f{r['pane']}\x1f{r.get('pid', '')}\x1fP\t"
+                                     f"\033[{col}m{ic}{RESET} {hostcol()}  {BOLD}{label}{RESET}  "
+                                     f"\033[{col}m{st or r.get('running') or ''}{RESET}  {DIM}{r.get('idle', '?')}{RESET}\n"
+                                     f"    {DIM}{what[:ww]}{RESET}")
+            else:
+                for sess in sessions_of(live):
+                    st = sess["state"]
+                    ic, col = ICON.get(st, ICON[""])
+                    f = sess["focus"]
+                    meta = f"{sess['panes']}p" + (f"/{sess['windows']}w" if sess["windows"] > 1 else "") + ("·att" if sess["attached"] else "")
+                    lines.append(f"{h}\x1f{sess['session']}\x1f{f['pane']}\x1f{f.get('pid', '')}\x1fS\t"
+                                 f"\033[{col}m{ic}{RESET} {hostcol()}  {BOLD}{sess['session']}{RESET}  "
+                                 f"\033[{col}m{st}{RESET}{'  ' if st else ''}{DIM}{meta} · idle {sess['idle']}{RESET}\n"
+                                 f"    {sess['what'][:ww]}")
+            lines.append(f"{h}\x1f+\x1f-\x1f-\x1fN\t  {DIM}＋ new on {h}: Claude (ctrl-n) · shell (ctrl-s){RESET}")
+        tmp = rows_file + ".tmp"
+        with open(tmp, "w") as fh:          # NUL-separated: items span two lines (fzf --read0)
+            fh.write("\0".join(lines) + "\0")
+        os.replace(tmp, rows_file)
+
+    hw, _ = widths()
+    head = f"{BOLD}tmux & Claude across {len(names)} machines{RESET}"
+    legend = "● approve  ◐ waiting  ⟳ working  ✳ claude idle  ○ shell"
+    keys = "enter attach · ctrl-n new Claude · ctrl-s new shell · ctrl-t sessions⇄panes · ctrl-r rescan · ctrl-/ preview · esc quit"
+    preview = f"{q(me)} _preview {{1}}"
+
+    def scanner():
+        # rescan every host every 5 s (or now, on ctrl-r / ctrl-t); each host's rows replace its old
+        # ones the moment they arrive, and the cursor stays on the same item (--track --id-nth=1)
+        last = 0.0
+        while True:
+            t0 = time.monotonic()
+            pending, failed = list(names), []
+            with ThreadPoolExecutor(max_workers=16) as ex:
+                futures = {ex.submit(scan_host, n, t): n for n, t in hosts}
+                for fut in as_completed(futures):
+                    h = futures[fut]
+                    res = fut.result()
+                    with lock:
+                        data[h] = res
+                    pending.remove(h)
+                    if res and res[0].get("err") in ("timeout", "unreachable"):
+                        failed.append(f"{h} {res[0]['err']}")
+                    render()
+                    state = (f"⏳ {len(names) - len(pending)}/{len(names)} · waiting for {', '.join(pending)}" if pending
+                             else f"✓ {len(names)} hosts · {time.monotonic() - t0:.1f}s · live, every 5s")
+                    if failed:
+                        state += "  ✗ " + ", ".join(failed)
+                    post(f"reload-sync(cat {rows_file})+change-header:{head}\n{DIM}{state}   {legend}{RESET}")
+            # wait for the next round, or a ctrl-r / ctrl-t nudge
+            until = time.monotonic() + 5
+            while time.monotonic() < until:
+                if os.path.exists(os.path.join(work, "nudge")):
+                    os.remove(os.path.join(work, "nudge"))
+                    render(); post(f"reload-sync(cat {rows_file})")
+                    if os.path.exists(os.path.join(work, "rescan")):
+                        os.remove(os.path.join(work, "rescan")); break
+                time.sleep(0.15)
+
+    def preview_refresher():
+        while True:
+            time.sleep(2)
+            post("refresh-preview")
+
+    render()
+    zoomed = kitty_zoom()
+    toggle = (f"execute-silent(v=$(cat {view_file}); [ \"$v\" = panes ] && echo sessions > {view_file} "
+              f"|| echo panes > {view_file}; touch {work}/nudge)")
+    try:
+        fzf = subprocess.Popen(
+            ["fzf", "--ansi", "--read0", "--layout=reverse", "--delimiter=\t", "--with-nth=2", "--id-nth=1", "--track",
+             "--gap", "--highlight-line",
+             "--no-sort", f"--listen=127.0.0.1:{port}", "--bind", f"start:reload-sync(cat {rows_file})",
+             "--header", f"{head}\n{DIM}⏳ connecting to {', '.join(names)}…   {legend}{RESET}",
+             "--header-first", "--footer", keys,
+             "--style=full:rounded", "--input-label", " claude · tmux ", "--prompt", "› ",
+             "--pointer", "▶", "--info=inline-right", "--expect=ctrl-n,ctrl-s",
+             "--bind", f"ctrl-t:{toggle}", "--bind", f"ctrl-r:execute-silent(touch {work}/rescan {work}/nudge)",
+             "--bind", "ctrl-/:toggle-preview",
+             "--preview", preview, "--preview-window", "right,62%,follow,<150(down,60%,follow)",
+             "--color", "hl:#fabd2f,hl+:#fabd2f,pointer:#fe8019,prompt:#b8bb26,header:#a89984,border:#665c54,"
+                        "label:#d79921,footer:#928374,bg+:#3c3836,gutter:-1,info:#83a598"],
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, text=True,
+            # the shell's FZF_DEFAULT_OPTS (e.g. --height=60%) must not shrink rt: full screen, always
+            env={k: v for k, v in os.environ.items() if k not in ("FZF_DEFAULT_OPTS", "FZF_DEFAULT_OPTS_FILE")})
+        threading.Thread(target=scanner, daemon=True).start()
+        threading.Thread(target=preview_refresher, daemon=True).start()
+        stdout = fzf.stdout.read()
+        fzf.wait()
+    finally:
+        kitty_unzoom(zoomed)
+    if fzf.returncode != 0:
+        return
+    out = stdout.splitlines()
+    key, sel = out[0], (out[1] if len(out) > 1 else "")
+    if not sel:
+        return
+    host, session, pane, pid, kind = sel.split("\t", 1)[0].split("\x1f")
+    if kind in ("L", "E"):
+        return
+    if key in ("ctrl-n", "ctrl-s") or kind == "N":
+        claude = key != "ctrl-s"
+        default = "claude-" + time.strftime("%H%M") if claude else "main"
+        name = input(f"new {'Claude' if claude else 'shell'} session on {host}, name [{default}]: ").strip() or default
+        d = input("directory [~]: ").strip() or "~"
+        session, pane, pid = new_session(host, name, d, claude), None, None
+    attach(host, session, pane, pid)
+
+
+def preview_key(key):
+    """fzf preview for one row: the session's windows and panes, then a live capture of the pane."""
+    host, session, pane, pid, kind = (key.split("\x1f") + ["", "", "", "", ""])[:5]
+    if kind == "N":
+        print(f"\n  Start something new on {BOLD}{host}{RESET}\n\n  ctrl-n  a new tmux session running Claude Code\n"
+              f"  ctrl-s  a new tmux session with a shell\n\n  You'll be asked for a name and a folder.")
+        return
+    if kind in ("L", "E"):
+        print(f"\n  {host}: not reachable right now. rt rescans every 5 s; ctrl-r rescans now.")
+        return
+    _, tgt = resolve(host)
+    target = pid or f"{session}:{pane}"
+    remote = (f"tmux list-windows -t {q(session)} -F '#{{?window_active,▸, }} #{{window_index}} #{{window_name}}  "
+              f"#{{window_panes}} pane(s)' 2>/dev/null; echo __CAP__; "
+              f"tmux capture-pane -p -e -t {q(target)} -S -80 2>&1 | tail -80")
+    r = ssh(tgt, remote, timeout=8)
+    wins, _, cap = r.stdout.partition("__CAP__\n")
+    print(f"{HOSTC}{host}{RESET} {DIM}›{RESET} {BOLD}{session}{RESET} {DIM}› pane {pane}{RESET}")
+    for w in wins.strip().splitlines():
+        print(f"{DIM}{w}{RESET}")
+    print(f"{DIM}{'─' * 60}{RESET}")
+    sys.stdout.write(cap or r.stderr)
+
+
+# ---------------------------------------------------------------- dashboard (kitty)
+# A kitty tab split in two: a live sidebar (this process, curses) on the left and a real kitty pane
+# on the right. While you browse, the right pane follows the highlighted session (a live view,
+# refreshed every second); enter turns it into the actual interactive tmux attach.
+
+def kitty_rc(*args):
+    """kitty remote control over its socket only (never through the terminal), failures quiet."""
+    sock = os.environ.get("KITTY_LISTEN_ON")
+    if not sock:
+        return subprocess.CompletedProcess(args, 1, "", "no kitty socket")
+    try:
+        return subprocess.run(["kitten", "@", "--to", sock, *args], capture_output=True, text=True,
+                              timeout=5, stdin=subprocess.DEVNULL)
+    except Exception as e:
+        return subprocess.CompletedProcess(args, 1, "", str(e))
+
+
+def in_kitty():
+    return bool(os.environ.get("KITTY_LISTEN_ON") and os.environ.get("KITTY_WINDOW_ID") and have("kitten"))
+
+
+def follow(state_file):
+    """The right pane while browsing: a live, full-size view of the highlighted session."""
+    import shutil as _sh
+    sys.stdout.write("\033[?25l")
+    last = None
+    try:
+        while True:
+            try:
+                key = open(state_file).read().strip()
+            except OSError:
+                key = ""
+            cols, lines = _sh.get_terminal_size((120, 40))
+            host, session, pane, pid, kind = (key.split("\x1f") + [""] * 5)[:5]
+            if kind in ("S", "P", "W"):
+                _, tgt = resolve(host)
+                target = pid or f"{session}:{pane}"
+                r = ssh(tgt, f"tmux capture-pane -p -e -t {q(target)} -S -{lines} 2>&1 | tail -{lines - 2}", timeout=6)
+                body = r.stdout or r.stderr
+                head = (f"{HOSTC}{host}{RESET} {DIM}›{RESET} {BOLD}{session}{RESET} {DIM}› pane {pane}"
+                        f"   ·   live view · enter in the sidebar to attach{RESET}")
+            elif kind == "N":
+                head = f"{BOLD}new session on {host}{RESET}"
+                body = ("\n  enter or n   a new tmux session running Claude Code\n"
+                        "  s            a new tmux session with a shell\n\n  You'll be asked for a name and a folder.")
+            else:
+                head, body = f"{BOLD}rt{RESET}", "\n  Pick a session in the sidebar."
+            frame = head + "\n" + f"{DIM}{'─' * (cols - 1)}{RESET}\n" + body
+            if frame != last:
+                sys.stdout.write("\033[H\033[2J" + frame)
+                sys.stdout.flush()
+                last = frame
+            time.sleep(1)
+    except KeyboardInterrupt:
+        pass
+
+
+def dashboard(only_claude=False):
+    import curses, locale, tempfile
+    locale.setlocale(locale.LC_ALL, "")
+    hosts = load_hosts()
+    if not hosts:
+        sys.exit(f"rt: no hosts. Add one: rt add user@host [name]   (file: {HOSTS_FILE})")
+    me = os.path.abspath(sys.argv[0])
+    names = [n for n, _ in hosts]
+    work = tempfile.mkdtemp(prefix="rt-dash-")
+    state_file = os.path.join(work, "selected")
+    open(state_file, "w").write("")
+    data, lock = {}, threading.Lock()
+    status = {"text": f"connecting to {len(names)} machines…", "rescan": threading.Event()}
+    right = {"id": None, "mode": None, "key": None}
+    my_id = os.environ.get("KITTY_WINDOW_ID")
+
+    def scanner():
+        while True:
+            t0 = time.monotonic()
+            with ThreadPoolExecutor(max_workers=16) as ex:
+                futures = {ex.submit(scan_host, n, t): n for n, t in hosts}
+                for fut in as_completed(futures):
+                    with lock:
+                        data[futures[fut]] = fut.result()
+            bad = [h for h, r in data.items() if r and r[0].get("err") in ("timeout", "unreachable")]
+            status["text"] = f"live · {time.monotonic() - t0:.1f}s" + (f" · ✗ {', '.join(bad)}" if bad else "")
+            status["rescan"].wait(5)
+            status["rescan"].clear()
+
+    def right_alive():
+        if not right["id"]:
+            return False
+        r = kitty_rc("ls", "--match", f"id:{right['id']}")
+        return r.returncode == 0 and '"id"' in r.stdout
+
+    def open_right(cmd, title, keep_focus):
+        if right["id"]:
+            kitty_rc("close-window", "--match", f"id:{right['id']}")
+        args = ["launch", "--match", f"window_id:{my_id}", "--location=vsplit", "--bias=76",
+                "--env", "KITTY_NO_WELCOME=1", "--title", title]
+        if keep_focus:
+            args.append("--keep-focus")
+        r = kitty_rc(*args, *cmd)
+        right["id"] = r.stdout.strip() or None
+
+    def show_follow():
+        open_right([sys.executable, me, "_follow", state_file], "rt · live view", keep_focus=True)
+        right["mode"] = "follow"
+
+    def attach_right(host, session, pane, pid):
+        name, tgt = resolve(host)
+        sel = ""
+        if pane and pane not in ("-", None):
+            sel = f"tmux select-window -t {q(session + ':' + pane.split('.')[0])} 2>/dev/null; "
+            if pid:
+                sel += f"tmux select-pane -t {q(pid)} 2>/dev/null; "
+        remote = f"{sel}tmux attach -t {q(session)} 2>/dev/null || tmux new-session -s {q(session)}"
+        check = subprocess.run(["ssh", "-o", "ControlPath=~/.ssh/rt-%C", "-O", "check", tgt],
+                               stdin=subprocess.DEVNULL, capture_output=True)
+        mux = MUX if check.returncode == 0 else []
+        open_right(["env", "TERM=xterm-256color", "ssh", *mux, "-t", tgt, remote], f"{name}:{session}", keep_focus=False)
+        right["mode"] = "attached"
+
+    def build_items():
+        """(key, lines) for the sidebar; key None = a host header (not selectable)."""
+        items = []
+        with lock:
+            snap = {h: list(r) for h, r in data.items()}
+        def rank(h):
+            rows = snap.get(h) or []
+            return min((STATE_RANK.get(r.get("state") or ("claude" if r.get("running") == "claude" else ""), 9)
+                        for r in rows if not r.get("err")), default=9)
+        for h in sorted(names, key=lambda h: (rank(h), names.index(h))):
+            rows = snap.get(h)
+            items.append((None, [("host", h)]))
+            if rows is None:
+                items.append((None, [("dim", "  … connecting")])); continue
+            if rows and rows[0].get("err") and rows[0]["err"] != "no tmux sessions":
+                items.append((None, [("err", f"  ✗ {rows[0]['err']}")])); continue
+            live = [r for r in rows if not r.get("err")]
+            if only_claude:
+                live = [r for r in live if r.get("running") == "claude"]
+            for sess in sessions_of(live):
+                f = sess["focus"]
+                key = "\x1f".join([h, sess["session"], f["pane"], f.get("pid", ""), "S"])
+                meta = f"{sess['panes']}p" + ("·att" if sess["attached"] else "")
+                items.append((key, [("state:" + sess["state"], sess["session"]),
+                                    ("meta", f"{sess['state'] + ' · ' if sess['state'] else ''}{meta} · {sess['idle']}"),
+                                    ("what", sess["what"])]))
+                # the session's windows (tmux tabs), each selectable: enter attaches to that window
+                wins = {}
+                for r in live:
+                    if r["session"] == sess["session"]:
+                        wins.setdefault(r["pane"].split(".")[0], []).append(r)
+                for widx in sorted(wins, key=lambda x: int(x) if x.isdigit() else 0):
+                    wp = wins[widx]
+                    wclaude = [r for r in wp if r.get("running") == "claude"]
+                    wst = min((r["state"] or "claude" for r in wclaude), key=lambda x: STATE_RANK.get(x, 9), default="")
+                    wname = wp[0].get("window_name") or (wp[0].get("running") or "")
+                    active = any(r.get("active") for r in wp)
+                    wkey = "\x1f".join([h, sess["session"], widx, "", "W"])
+                    items.append((wkey, [("win:" + wst, f"{widx}:{wname}"
+                                          + (f" ({len(wp)}p)" if len(wp) > 1 else "") + (" •" if active else ""))]))
+            items.append(("\x1f".join([h, "+", "-", "", "N"]), [("new", "＋ new Claude / shell")]))
+        return items
+
+    def run(stdscr):
+        curses.curs_set(0)
+        curses.use_default_colors()
+        # gruvbox on the terminal's own background; every colour also gets a "selected" twin on bg 239,
+        # because curses cannot combine two colour pairs (OR-ing them made dark-on-dark text)
+        palette = {"host": 108, "dim": 248, "err": 167, "meta": 250, "what": 223, "new": 248, "win": 251,
+                   "APPROVE": 203, "WAITING": 214, "working": 142, "claude": 208, "": 252, "title": 214}
+        pairs, sel_pairs = {}, {}
+        n256 = curses.COLORS >= 256
+        for i, (k, c) in enumerate(palette.items(), start=1):
+            curses.init_pair(i, c if n256 else -1, -1)
+            curses.init_pair(i + 40, (c if n256 else -1), 239 if n256 else -1)
+            pairs[k], sel_pairs[k] = i, i + 40
+        stdscr.timeout(250)
+        sel_key = None
+        while True:
+            items = build_items()
+            keys = [k for k, _ in items if k]
+            if keys and sel_key not in keys:
+                sel_key = keys[0]
+            if sel_key and sel_key != right.get("key"):
+                open(state_file, "w").write(sel_key)
+                right["key"] = sel_key
+            h, w = stdscr.getmaxyx()
+            stdscr.erase()
+            stdscr.addnstr(0, 1, "rt", w - 2, curses.color_pair(pairs["title"]) | curses.A_BOLD)
+            stdscr.addnstr(0, 4, f"· {status['text']}", w - 5, curses.color_pair(pairs["dim"]))
+            y = 2
+            for key, parts in items:
+                if y >= h - 3:
+                    break
+                selected = key is not None and key == sel_key
+                for i, (kind, text) in enumerate(parts):
+                    if y >= h - 3:
+                        break
+                    attr = 0
+                    if kind == "host":
+                        line, attr = text, curses.color_pair(pairs["host"]) | curses.A_BOLD
+                        y += 0 if y == 2 else 1   # a blank line between machines
+                    elif kind.startswith("state:"):
+                        st = kind[6:]
+                        icon = ICON.get(st, ICON[""])[0]
+                        line = f" {'▶' if selected else ' '} {icon} {text}"
+                        attr = curses.color_pair(pairs.get(st, pairs[""])) | curses.A_BOLD
+                    elif kind.startswith("win:"):
+                        st = kind[4:]
+                        icon = ICON.get(st, ("·", ""))[0] if st else "·"
+                        line = f"   {'▶' if selected else ' '} └ {icon} {text}"
+                        attr = curses.color_pair(pairs.get(st, pairs["win"])) if st else curses.color_pair(pairs["win"])
+                    elif kind == "what":
+                        line, attr = f"      {text}", curses.color_pair(pairs["what"])
+                    elif kind == "meta":
+                        line, attr = f"      {text}", curses.color_pair(pairs["meta"])
+                    else:
+                        line, attr = (f" {'▶' if selected else ' '} {text}" if kind == "new" else text), curses.color_pair(pairs.get(kind, pairs["dim"]))
+                    if selected:
+                        # same colour, highlighted background (no reverse video, no pair mixing)
+                        base = kind.split(":", 1)[1] if ":" in kind else kind
+                        sp = sel_pairs.get(base if base in sel_pairs else ("win" if kind.startswith("win") else ""), sel_pairs[""])
+                        attr = curses.color_pair(sp) | (attr & curses.A_BOLD)
+                    try:
+                        stdscr.addnstr(y, 0, line.ljust(w - 1), w - 1, attr)
+                    except curses.error:
+                        pass
+                    y += 1
+            foot = ["↑↓ jk move   enter attach", "n new Claude  s new shell", "p live view  r rescan  q quit"]
+            for i, f in enumerate(foot):
+                try:
+                    stdscr.addnstr(h - 3 + i, 1, f, w - 2, curses.color_pair(pairs["dim"]))
+                except curses.error:
+                    pass
+            stdscr.refresh()
+            ch = stdscr.getch()
+            if ch == -1:
+                continue
+            if ch in (ord("q"), 27):
+                break
+            if ch in (curses.KEY_DOWN, ord("j"), curses.KEY_UP, ord("k")) and keys:
+                i = keys.index(sel_key) if sel_key in keys else 0
+                i = min(len(keys) - 1, i + 1) if ch in (curses.KEY_DOWN, ord("j")) else max(0, i - 1)
+                sel_key = keys[i]
+                # while browsing, the right pane follows the cursor; an attached session stays put
+                # (enter switches it, p goes back to the live view)
+                if right["mode"] is None or (right["mode"] == "follow" and not right_alive()):
+                    show_follow()
+            elif ch == ord("r"):
+                status["rescan"].set()
+            elif ch == ord("p"):
+                show_follow()
+            elif ch in (10, 13, curses.KEY_ENTER, ord("n"), ord("s")) and sel_key:
+                host, session, pane, pid, kind = sel_key.split("\x1f")
+                if kind == "N" or ch in (ord("n"), ord("s")):
+                    claude = ch != ord("s")
+                    curses.def_prog_mode(); curses.endwin()
+                    default = "claude-" + time.strftime("%H%M") if claude else "main"
+                    try:
+                        name = input(f"new {'Claude' if claude else 'shell'} session on {host}, name [{default}]: ").strip() or default
+                        d = input("directory [~]: ").strip() or "~"
+                        session = new_session(host, name, d, claude)
+                        status["rescan"].set()
+                        attach_right(host, session, None, None)
+                    except (EOFError, KeyboardInterrupt, SystemExit):
+                        pass
+                    curses.reset_prog_mode(); stdscr.refresh()
+                else:
+                    attach_right(host, session, pane, pid)
+
+    threading.Thread(target=scanner, daemon=True).start()
+    show_follow()
+    try:
+        curses.wrapper(run)
+    finally:
+        if right["id"] and right["mode"] == "follow":
+            kitty_rc("close-window", "--match", f"id:{right['id']}")
+
+
+# ---------------------------------------------------------------- main
+def main(argv):
+    if not argv:
+        # inside kitty: open the dashboard in its own tab (sidebar + live session pane);
+        # elsewhere (or `rt pick`): the fzf picker
+        if in_kitty() and not os.environ.get("RT_DASH"):
+            kitty_rc("launch", "--type=tab", "--tab-title", "rt", "--env", "RT_DASH=1", "--env", "KITTY_NO_WELCOME=1",
+                     sys.executable, os.path.abspath(sys.argv[0]), "_dash")
+            return
+        return picker()
+    cmd, rest = argv[0], argv[1:]
+    if cmd in ("-h", "--help", "help"):
+        print(__doc__); return
+    if cmd == "ls":
+        head, lines, _ = fmt_rows(scan(rest or None), sys.stdout.isatty())
+        print(head); print("\n".join(lines)); return
+    if cmd == "claude":
+        if (rest and rest[0] == "ls") or not sys.stdout.isatty():
+            rows = [r for r in scan() if r.get("running") == "claude"]
+            head, lines, _ = fmt_rows(rows, sys.stdout.isatty()); print(head); print("\n".join(lines)); return
+        return picker(only_claude=True)
+    if cmd in ("new", "shell"):
+        if not rest:
+            sys.exit(f"usage: rt {cmd} <target> [name] [dir]")
+        n = new_session(rest[0], rest[1] if len(rest) > 1 else None, rest[2] if len(rest) > 2 else "~", cmd == "new")
+        return attach(rest[0], n)
+    if cmd == "_dash":
+        return dashboard()
+    if cmd == "_follow":
+        return follow(rest[0])
+    if cmd == "pick":
+        return picker()
+    if cmd == "_preview":
+        return preview_key(rest[0] if rest else "")
+    if cmd == "peek":
+        n = int(rest[rest.index("-n") + 1]) if "-n" in rest else 40
+        return peek(rest[0], rest[1], n)
+    if cmd == "send":
+        return send(rest[0], rest[1], " ".join(rest[2:]))
+    if cmd == "watch":
+        return watch(int(rest[rest.index("-i") + 1]) if "-i" in rest else 30)
+    if cmd == "hosts":
+        for n, t in load_hosts():
+            print(f"{n:<12}{t}")
+        return
+    if cmd == "add":
+        return add_host(rest[0], rest[1] if len(rest) > 1 else None)
+    if cmd == "rm":
+        return rm_host(rest[0])
+    if cmd == "doctor":
+        return doctor(rest[0])
+    return attach(cmd, rest[0] if rest else "main")
+
+
+if __name__ == "__main__":
+    try:
+        main(sys.argv[1:])
+    except KeyboardInterrupt:
+        pass

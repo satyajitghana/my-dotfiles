@@ -1,0 +1,62 @@
+# kitty status bar: the right side of the tab bar, drawn by tab_bar.py.
+#
+# Segments are drawn left to right in this order. When the window is too narrow, the lowest
+# `priority` is dropped first (default 1). Changes here apply within a second; tab_bar.py
+# changes need a kitty restart. `context = true` segments follow the focused window's machine.
+#
+# Each segment runs `command` every `interval` seconds in the background (never blocking kitty)
+# and shows its output: plain text, or one line of JSON {"text": "...", "fg": "#rrggbb"}.
+# Empty output hides the segment. `fg`/`bg` here are defaults the command can override.
+#
+# To add a provider (Codex usage, a remote job, anything): write a script that prints one line,
+# drop it in ~/.config/kitty/status/, add a [[segment]] here, then reload kitty (ctrl+cmd+,).
+# The special command "builtin:clock" is drawn in-process.
+
+[[segment]]
+name = "now_playing"
+priority = 0
+command = ["python3", "~/.config/kitty/status/now_playing.py"]
+interval = 10
+bg = "#3c3836"
+
+[[segment]]
+name = "claude"
+priority = 4
+# Optional: add "--block-limit", "2000000", "--week-limit", "150000000" (tokens) to show percentages.
+# --week-limit is only for the local fallback estimate: tokens that equal 100% on your plan.
+# Anthropic's usage endpoint (the numbers /usage shows); falls back to the local estimate, marked "~".
+# context = true: on a server, shows that server's Claude account (or the Mac's when it has none).
+command = ["python3", "~/.config/kitty/status/claude_plan.py", "--week-limit", "197400000"]
+context = true
+interval = 60
+bg = "#3c3836"
+
+# [[segment]]
+# name = "codex"
+# command = ["python3", "~/.config/kitty/status/codex_usage.py"]   # same contract as claude_usage.py
+# interval = 60
+# bg = "#3c3836"
+
+[[segment]]
+name = "cpu_mem"
+priority = 1
+# context = true: the focused window's machine (its name shown first when it is a server).
+command = ["python3", "~/.config/kitty/status/cpu_mem.py"]
+context = true
+interval = 3
+bg = "#3c3836"
+
+[[segment]]
+name = "battery"
+priority = 2
+command = ["python3", "~/.config/kitty/status/battery.py"]
+interval = 60
+bg = "#3c3836"
+
+[[segment]]
+name = "clock"
+priority = 3
+command = "builtin:clock"
+format = "\U000f00f0 %a %d %b  %H:%M"
+fg = "#ebdbb2"
+bg = "#504945"
