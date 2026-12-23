@@ -18,8 +18,9 @@ import tempfile
 import time
 
 from kittens.tui.handler import result_handler
+from kitty.constants import config_dir
 
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, config_dir)  # kitty runs kittens without __file__
 from split_here import remote_of  # noqa: E402  (same ssh detection as cmd+enter)
 
 REMOTE_DIR = "/tmp/claude-paste"
@@ -61,8 +62,10 @@ def handle_result(args, answer, target_window_id, boss):
     if w is None:
         return
 
+    here = ("--match", f"id:{target_window_id}")  # this window, whatever has focus by now
+
     def plain():
-        boss.call_remote_control(w, ("send-key", "ctrl+v"))
+        boss.call_remote_control(w, ("send-key", *here, "ctrl+v"))
 
     host, opts = remote_of(w)
     if not host:
@@ -81,10 +84,10 @@ def handle_result(args, answer, target_window_id, boss):
             r = subprocess.run(cmd, stdin=fh, capture_output=True, timeout=30)
         if r.returncode != 0:
             err = r.stderr.decode(errors="replace").strip().splitlines()[-1:] or ["ssh failed"]
-            boss.call_remote_control(w, ("send-text", f"# image paste failed: {err[0]}"))
+            boss.call_remote_control(w, ("send-text", *here, f"# image paste failed: {err[0]}"))
             return
         # bracketed paste, so Claude Code sees a paste (and attaches the image) rather than typing
-        boss.call_remote_control(w, ("send-text", "--bracketed-paste=auto", remote + " "))
+        boss.call_remote_control(w, ("send-text", *here, "--bracketed-paste=auto", remote + " "))
     finally:
         try:
             os.unlink(local)
